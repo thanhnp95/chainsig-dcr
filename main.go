@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"syscall/js"
 
 	"github.com/decred/dcrd/chaincfg/chainhash"
@@ -15,16 +16,6 @@ import (
 	"github.com/decred/dcrd/txscript/v4/stdaddr"
 	"github.com/decred/dcrd/wire"
 )
-
-type getScriptReq struct {
-	Address string `json:"address"`
-	Network string `json:"network"`
-}
-
-type applySigsReq struct {
-	UnsignedTxHex string   `json:"unsignedTxHex"`
-	Signatures    []string `json:"signatures"` // hex-encoded 64-byte raw sig
-}
 
 // =======================
 //  Helpers & types
@@ -49,6 +40,56 @@ func getNetParams(network string) (*chaincfg.Params, stdaddr.AddressParams) {
 	// V0 = script version 0
 	addrParams := stdaddr.AddressParamsV0(netParams)
 	return netParams, addrParams
+}
+
+// convert R|S from MPC signature to DER encoded signature + sighash byte
+func rsToDER(sigBytes []byte) ([]byte, error) {
+	if len(sigBytes) != 64 {
+		return nil, fmt.Errorf("signature must be 64 bytes R||S, got %d", len(sigBytes))
+	}
+
+	r := new(big.Int).SetBytes(sigBytes[:32])
+	s := new(big.Int).SetBytes(sigBytes[32:])
+
+	// R,S must be > 0
+	if r.Sign() <= 0 || s.Sign() <= 0 {
+		return nil, fmt.Errorf("R or S is zero or negative")
+	}
+
+	rb := r.Bytes()
+	sb := s.Bytes()
+
+	// If high bit set → prepend 0x00 to avoid being interpreted as a negative number
+	if rb[0]&0x80 != 0 {
+		rb = append([]byte{0x00}, rb...)
+	}
+	if sb[0]&0x80 != 0 {
+		sb = append([]byte{0x00}, sb...)
+	}
+
+	// DER = 0x30 len(0x02 lenR R 0x02 lenS S)
+	// SUM payload = 2+len(rb) + 2+len(sb)
+	seqLen := 2 + len(rb) + 2 + len(sb)
+
+	der := make([]byte, 0, 2+seqLen)
+	der = append(der, 0x30, byte(seqLen))
+	der = append(der, 0x02, byte(len(rb)))
+	der = append(der, rb...)
+	der = append(der, 0x02, byte(len(sb)))
+	der = append(der, sb...)
+
+	return der, nil
+}
+
+type getScriptReq struct {
+	Address string `json:"address"`
+	Network string `json:"network"`
+}
+
+type applySigsReq struct {
+	UnsignedTxHex string   `json:"unsignedTxHex"`
+	Signatures    []string `json:"signatures"` // hex-encoded 64-byte raw R||S
+	PubKeyHex     string   `json:"pubKeyHex"`  // hex-encoded 33-byte compressed pubkey
 }
 
 type deriveAddressReq struct {
@@ -77,12 +118,13 @@ type buildUnsignedTxReq struct {
 }
 
 // =======================
-//  deriveAddress wrapper
+//
+//	deriveAddress wrapper
+//
 // =======================
 //
 // Input:  { pubKeyHex, network }
 // Output: { address } or { error: ... }
-
 func deriveAddressWrapper(this js.Value, args []js.Value) interface{} {
 	if len(args) != 1 {
 		return js.ValueOf(map[string]interface{}{"error": "expected 1 arg (json)"})
@@ -115,12 +157,13 @@ func deriveAddressWrapper(this js.Value, args []js.Value) interface{} {
 }
 
 // =======================
-//  buildUnsignedTx wrapper
+//
+//	buildUnsignedTx wrapper
+//
 // =======================
 //
 // Input:  buildUnsignedTxReq JSON
 // Output: { unsignedTxHex, hashesToSign[] } or { error: ... }
-
 func buildUnsignedTxWrapper(this js.Value, args []js.Value) interface{} {
 	if len(args) != 1 {
 		return js.ValueOf(`{"error":"expected 1 arg (json)"}`)
@@ -202,6 +245,7 @@ func buildUnsignedTxWrapper(this js.Value, args []js.Value) interface{} {
 	return js.ValueOf(string(jsonBytes))
 }
 
+// Get pkscript
 func getPkScriptWrapper(this js.Value, args []js.Value) interface{} {
 	if len(args) != 1 {
 		return js.ValueOf(map[string]interface{}{"error": "expected 1 arg"})
@@ -251,28 +295,43 @@ func applySignaturesWrapper(this js.Value, args []js.Value) interface{} {
 		return jsError(fmt.Errorf("signature count mismatch"))
 	}
 
+	pubKeyBytes, err := hex.DecodeString(req.PubKeyHex)
+	if err != nil {
+		return jsError(fmt.Errorf("invalid pubKeyHex: %w", err))
+	}
+
 	for i := range msgTx.TxIn {
 		sigBytes, err := hex.DecodeString(req.Signatures[i])
+		if err != nil {
+			return jsError(fmt.Errorf("invalid signature hex: %w", err))
+		}
+
+		// R||S -> DER
+		sigDER, err := rsToDER(sigBytes)
 		if err != nil {
 			return jsError(err)
 		}
 
-		// Build scriptSig (Decred scriptSig = push sig + push pubkey)
-		sigScript := txscript.NewScriptBuilder()
-		sigScript.AddData(sigBytes)
+		// append SigHashAll
+		sigDER = append(sigDER, byte(txscript.SigHashAll))
 
-		// You ALSO need pubkey — so inside unsignedTx you must embed pubkey or pass it externally.
-		// For now, assume pubkey is inside Signature (R|S|V not needed in Decred)
-		// Probably you must pass pubkey from TS also!
-		// Example:
-		// sigScript.AddData(pubkeyBytes)
+		// scriptSig = PUSH(sigDER+hashType) PUSH(pubkey)
+		sigScript := txscript.NewScriptBuilder().
+			AddData(sigDER).
+			AddData(pubKeyBytes)
 
-		finalSigScript, _ := sigScript.Script()
+		finalSigScript, err := sigScript.Script()
+		if err != nil {
+			return jsError(err)
+		}
+
 		msgTx.TxIn[i].SignatureScript = finalSigScript
 	}
 
 	var buf bytes.Buffer
-	msgTx.Serialize(&buf)
+	if err := msgTx.Serialize(&buf); err != nil {
+		return jsError(err)
+	}
 
 	return js.ValueOf(map[string]any{
 		"signedTxHex": hex.EncodeToString(buf.Bytes()),
@@ -301,6 +360,5 @@ func main() {
 	js.Global().Set("dcr_getPkScript", module["getPkScript"])
 	js.Global().Set("dcr_applySignatures", module["applySignatures"])
 
-	// block forever
 	select {}
 }
